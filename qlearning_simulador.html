@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Simulador Q-Learning + PostgreSQL en Vivo</title>
+  <style>
+    body { font-family: 'Segoe UI', sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
+    h1, h2 { margin-top: 0; color: #38bdf8; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; max-width: 1200px; margin: auto; }
+    .card { background: #1e293b; border-radius: 10px; padding: 16px; border: 1px solid #334155; }
+    .full { grid-column: 1 / -1; }
+    .controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+    label { display: flex; flex-direction: column; font-size: 0.9rem; gap: 4px; }
+    input, select { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 6px; padding: 6px 8px; }
+    .btns { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    button { background: #0284c7; color: white; border: none; padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; }
+    button:hover { background: #0369a1; }
+    button.sec { background: #475569; }
+    button.sec:hover { background: #334155; }
+    button.sync { background: #059669; }
+    button.sync:hover { background: #047857; }
+    .status { font-size: 0.85rem; color: #34d399; margin-left: auto; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.9rem; }
+    th, td { border: 1px solid #334155; padding: 6px 8px; text-align: center; }
+    th { background: #0f172a; color: #38bdf8; }
+    .best { background: #064e3b; color: #6ee7b7; font-weight: bold; }
+    svg { width: 100%; height: 280px; background: #0b1120; border-radius: 8px; border: 1px solid #334155; }
+    .legend { font-size: 0.85rem; color: #94a3b8; margin-top: 8px; }
+    @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="grid">
+    <div class="card full">
+      <h1>Simulador Q-Learning conectado a PostgreSQL</h1>
+      <div class="controls">
+        <label>Episodios
+          <input type="number" id="episodios" value="100" min="1" max="5000" />
+        </label>
+        <label>Alpha (Tasa aprendizaje)
+          <input type="number" id="alpha" value="0.5" step="0.05" min="0.01" max="1" />
+        </label>
+        <label>Gamma (Descuento)
+          <input type="number" id="gamma" value="1.0" step="0.05" min="0" max="1" />
+        </label>
+        <label>Epsilon (Exploración)
+          <input type="number" id="epsilon" value="0.3" step="0.05" min="0" max="1" />
+        </label>
+        <label>Q Inicial
+          <input type="number" id="qInit" value="0" step="1" />
+        </label>
+      </div>
+      <div class="btns">
+        <button onclick="entrenar()">Entrenar en PostgreSQL</button>
+        <button class="sync" onclick="cargarDatos()">Recargar desde PostgreSQL</button>
+        <button class="sec" onclick="reiniciarQ()">Reiniciar Tabla Q</button>
+        <button class="sec" onclick="restaurarLibro()">Restaurar Datos del Libro</button>
+        <span id="status" class="status">Conectando...</span>
+      </div>
+    </div>
+
+    <!-- GRÁFICO EN VIVO -->
+    <div class="card full">
+      <h2>Gráfico del Entorno y Política Óptima (π*) en Vivo</h2>
+      <svg id="grafoSvg" viewBox="0 0 800 280"></svg>
+      <div class="legend">
+        <span style="color:#34d399; font-weight:bold;">■ Flechas verdes:</span> Mejor acción aprendida (π*) en cada estado |
+        <span style="color:#94a3b8;">■ Flechas grises:</span> Otras acciones posibles |
+        Formato etiqueta: <b>acción / r = recompensa | Q = valor</b>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>1. Tabla `entorno` (PostgreSQL)</h2>
+      <p style="font-size:0.85rem; color:#94a3b8;">Cada cambio se guarda automáticamente en la base de datos.</p>
+      <table>
+        <thead>
+          <tr><th>Estado</th><th>Acción</th><th>Estado Sig.</th><th>Recompensa</th></tr>
+        </thead>
+        <tbody id="tablaEntorno"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>2. Tabla `q_table` y Política Óptima (π*)</h2>
+      <p style="font-size:0.85rem; color:#94a3b8;">Valores leídos directamente desde PostgreSQL.</p>
+      <table>
+        <thead>
+          <tr><th>Estado</th><th>Acción</th><th>Valor Q(s,a)</th><th>¿Óptima?</th></tr>
+        </thead>
+        <tbody id="tablaQ"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const statusEl = document.getElementById('status');
+
+    // Posiciones fijas de los nodos (Figura 11.2)
+    const POS = {
+      S0: { x: 100, y: 140 },
+      S1: { x: 320, y: 65 },
+      S2: { x: 320, y: 215 },
+      S3: { x: 560, y: 65 },
+      S4: { x: 700, y: 185 }
+    };
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+
+    async function cargarDatos() {
+      setStatus('Leyendo PostgreSQL...');
+      const res = await fetch('/api/datos');
+      const data = await res.json();
+      renderTodo(data);
+      setStatus('Sincronizado con PostgreSQL');
+    }
+
+    function renderGrafo(data, mejores) {
+      const svg = document.getElementById('grafoSvg');
+      const qMap = {};
+      data.q_table.forEach(row => { qMap[`${row.estado}_${row.accion}`] = row.valor_q; });
+
+      let html = `
+        <defs>
+          <marker id="arrow-gray" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+          </marker>
+          <marker id="arrow-green" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+          </marker>
+        </defs>
+      `;
+
+      // Dibujar aristas
+      data.entorno.forEach(item => {
+        const p1 = POS[item.estado];
+        const p2 = POS[item.sig];
+        if (!p1 || !p2) return;
+
+        const qVal = qMap[`${item.estado}_${item.accion}`] ?? 0;
+        const esOptima = qVal === mejores[item.estado];
+        const color = esOptima ? '#34d399' : '#64748b';
+        const marker = esOptima ? 'url(#arrow-green)' : 'url(#arrow-gray)';
+        const strokeW = esOptima ? 3 : 1.8;
+
+        // Curvar ligeramente si hay aristas en sentido opuesto (ej. S1 <-> S3)
+        const mx = (p1.x + p2.x) / 2;
+        const my = (p1.y + p2.y) / 2;
+        const dx = p2.x - p1.x;
+        const dy = p2.y - p1.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const offset = (item.estado === 'S1' && item.sig === 'S3') ? -24 :
+                       (item.estado === 'S3' && item.sig === 'S1') ? -24 : 0;
+
+        const cx = mx - (dy / len) * offset;
+        const cy = my + (dx / len) * offset;
+
+        html += `<path d="M ${p1.x} ${p1.y} Q ${cx} ${cy} ${p2.x} ${p2.y}"
+                  fill="none" stroke="${color}" stroke-width="${strokeW}" marker-end="${marker}" />`;
+
+        // Etiqueta sobre la flecha
+        const lx = offset !== 0 ? cx : mx;
+        const ly = offset !== 0 ? cy - 6 : my - 8;
+        const etiqueta = `${item.accion} / r=${item.r} | Q=${qVal.toFixed(1)}`;
+        html += `
+          <rect x="${lx - 58}" y="${ly - 12}" width="116" height="18" rx="4" fill="#0f172a" stroke="${color}" stroke-width="0.8" />
+          <text x="${lx}" y="${ly + 1}" text-anchor="middle" fill="${esOptima ? '#6ee7b7' : '#cbd5e1'}" font-size="11" font-weight="600">${etiqueta}</text>
+        `;
+      });
+
+      // Dibujar nodos
+      Object.entries(POS).forEach(([nombre, p]) => {
+        const esTerminal = nombre === 'S4';
+        const esInicio = nombre === 'S0';
+        const fill = esTerminal ? '#065f46' : (esInicio ? '#0369a1' : '#1e293b');
+        const stroke = esTerminal ? '#34d399' : '#38bdf8';
+        html += `
+          <circle cx="${p.x}" cy="${p.y}" r="24" fill="${fill}" stroke="${stroke}" stroke-width="2.5" />
+          <text x="${p.x}" y="${p.y + 5}" text-anchor="middle" fill="#f8fafc" font-size="14" font-weight="bold">${nombre}</text>
+        `;
+      });
+
+      svg.innerHTML = html;
+    }
+
+    function renderTodo(data) {
+      const tbodyE = document.getElementById('tablaEntorno');
+      tbodyE.innerHTML = '';
+      data.entorno.forEach(item => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><b>${item.estado}</b></td>
+          <td>${item.accion}</td>
+          <td>
+            <select onchange="guardarCambio('${item.estado}', '${item.accion}', this.value, this.parentElement.nextElementSibling.querySelector('input').value)">
+              ${['S0','S1','S2','S3','S4'].map(s => `<option value="${s}" ${s === item.sig ? 'selected' : ''}>${s}</option>`).join('')}
+            </select>
+          </td>
+          <td>
+            <input type="number" value="${item.r}" style="width:75px"
+              onchange="guardarCambio('${item.estado}', '${item.accion}', this.parentElement.previousElementSibling.querySelector('select').value, this.value)" />
+          </td>
+        `;
+        tbodyE.appendChild(tr);
+      });
+
+      const tbodyQ = document.getElementById('tablaQ');
+      tbodyQ.innerHTML = '';
+      const mejores = {};
+      data.q_table.forEach(row => {
+        if (mejores[row.estado] === undefined || row.valor_q > mejores[row.estado]) {
+          mejores[row.estado] = row.valor_q;
+        }
+      });
+
+      data.q_table.forEach(row => {
+        const esOptima = row.valor_q === mejores[row.estado];
+        const tr = document.createElement('tr');
+        if (esOptima) tr.className = 'best';
+        tr.innerHTML = `
+          <td>${row.estado}</td>
+          <td>${row.accion}</td>
+          <td>${row.valor_q.toFixed(4)}</td>
+          <td>${esOptima ? 'Sí (π*)' : '-'}</td>
+        `;
+        tbodyQ.appendChild(tr);
+      });
+
+      renderGrafo(data, mejores);
+    }
+
+    async function guardarCambio(estado, accion, estado_siguiente, recompensa) {
+      setStatus('Guardando en PostgreSQL...');
+      await fetch('/api/entorno', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          estado,
+          accion,
+          estado_siguiente,
+          recompensa: parseFloat(recompensa) || 0
+        })
+      });
+      await cargarDatos();
+      setStatus(`Guardado en PostgreSQL: ${estado} -> ${accion} (${recompensa})`);
+    }
+
+    async function entrenar() {
+      setStatus('Entrenando en PostgreSQL...');
+      const res = await fetch('/api/entrenar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          episodios: parseInt(document.getElementById('episodios').value) || 100,
+          alpha: parseFloat(document.getElementById('alpha').value),
+          gamma: parseFloat(document.getElementById('gamma').value),
+          epsilon: parseFloat(document.getElementById('epsilon').value)
+        })
+      });
+      renderTodo(await res.json());
+      setStatus('Entrenamiento completado en PostgreSQL');
+    }
+
+    async function reiniciarQ() {
+      setStatus('Reiniciando q_table...');
+      const res = await fetch('/api/reiniciar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ q_init: parseFloat(document.getElementById('qInit').value) || 0 })
+      });
+      renderTodo(await res.json());
+      setStatus('Tabla Q reiniciada en PostgreSQL');
+    }
+
+    async function restaurarLibro() {
+      setStatus('Restaurando datos del libro...');
+      const res = await fetch('/api/restaurar', { method: 'POST' });
+      renderTodo(await res.json());
+      setStatus('Datos originales restaurados en PostgreSQL');
+    }
+
+    cargarDatos();
+  async function llamarAPI(url, opciones = {}) {
+      const res = await fetch(url, opciones);
+      if (!res.ok) {
+        const detalle = await res.text();
+        throw new Error(`Error ${res.status}: ${detalle}`);
+      }
+      return await res.json();
+    }
+
+    async function cargarDatos() {
+      try {
+        setStatus('Leyendo PostgreSQL...');
+        const data = await llamarAPI('/api/datos');
+        renderTodo(data);
+        setStatus('Sincronizado con PostgreSQL');
+      } catch (err) {
+        statusEl.style.color = '#f87171';
+        setStatus('Error: ' + err.message);
+      }
+    }
+
+    async function guardarCambio(estado, accion, estado_siguiente, recompensa) {
+      try {
+        setStatus('Guardando en PostgreSQL...');
+        await llamarAPI('/api/entorno', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            estado,
+            accion,
+            estado_siguiente,
+            recompensa: parseFloat(recompensa) || 0
+          })
+        });
+        await cargarDatos();
+        statusEl.style.color = '#34d399';
+        setStatus(`Guardado en PostgreSQL: ${estado} -> ${accion} (${recompensa})`);
+      } catch (err) {
+        statusEl.style.color = '#f87171';
+        setStatus('Error al guardar: ' + err.message);
+      }
+    }
+
+    async function entrenar() {
+      try {
+        setStatus('Entrenando en PostgreSQL...');
+        const data = await llamarAPI('/api/entrenar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            episodios: parseInt(document.getElementById('episodios').value) || 100,
+            alpha: parseFloat(document.getElementById('alpha').value),
+            gamma: parseFloat(document.getElementById('gamma').value),
+            epsilon: parseFloat(document.getElementById('epsilon').value)
+          })
+        });
+        renderTodo(data);
+        statusEl.style.color = '#34d399';
+        setStatus('Entrenamiento completado en PostgreSQL');
+      } catch (err) {
+        statusEl.style.color = '#f87171';
+        setStatus('Error al entrenar: ' + err.message);
+      }
+    }
+
+    async function reiniciarQ() {
+      try {
+        setStatus('Reiniciando q_table...');
+        const data = await llamarAPI('/api/reiniciar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ q_init: parseFloat(document.getElementById('qInit').value) || 0 })
+        });
+        renderTodo(data);
+        statusEl.style.color = '#34d399';
+        setStatus('Tabla Q reiniciada en PostgreSQL');
+      } catch (err) {
+        statusEl.style.color = '#f87171';
+        setStatus('Error al reiniciar: ' + err.message);
+      }
+    }
+
+    async function restaurarLibro() {
+      try {
+        setStatus('Restaurando datos del libro...');
+        const data = await llamarAPI('/api/restaurar', { method: 'POST' });
+        renderTodo(data);
+        statusEl.style.color = '#34d399';
+        setStatus('Datos originales restaurados en PostgreSQL');
+      } catch (err) {
+        statusEl.style.color = '#f87171';
+        setStatus('Error al restaurar: ' + err.message);
+      }
+    }
+  </script>
+</body>
+</html>
